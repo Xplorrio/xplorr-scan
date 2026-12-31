@@ -1,0 +1,27 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The action itself, over this repository. Its fixture is wrong on purpose.
+      - uses: ./
+      - name: The summary lists the known problems
+        run: grep -q "AWS-0107" "$RUNNER_TEMP/xplorr-scan/report.json"
+      - name: Unit tests, with the Trivy the action installed
+        run: TRIVY_BIN="$RUNNER_TEMP/xplorr-scan/trivy" node --test test/report.test.mjs

@@ -1,0 +1,48 @@
+name: Xplorr scan
+description: Finds security problems in Terraform, Dockerfiles, Kubernetes manifests, Helm charts and CloudFormation, on your own runner.
+branding:
+  icon: shield
+  color: blue
+
+inputs:
+  connection-id:
+    description: Your GitHub connection in Xplorr. Without it the result stays in the job summary and nothing leaves the runner.
+    default: ''
+  xplorr-url:
+    description: Address of the Xplorr console.
+    default: https://console.xplorr.io
+
+runs:
+  using: composite
+  steps:
+    - name: Install Trivy
+      shell: bash
+      env:
+        TRIVY_VERSION: 0.77.0
+        SHA256_X64: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+        SHA256_ARM64: fd74c0251b136a68532f1cdbe38c3a52c2da1b4f11b0b81f643babfbc36ca595
+      run: |
+        case "$RUNNER_OS-$RUNNER_ARCH" in
+          Linux-X64) build=Linux-64bit; sum=$SHA256_X64 ;;
+          Linux-ARM64) build=Linux-ARM64; sum=$SHA256_ARM64 ;;
+          *) echo "::error::Xplorr scan needs a Linux runner, x64 or arm64"; exit 1 ;;
+        esac
+        mkdir -p "$RUNNER_TEMP/xplorr-scan" && cd "$RUNNER_TEMP/xplorr-scan"
+        curl -fsSL --retry 3 -o trivy.tar.gz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_${build}.tar.gz"
+        echo "$sum  trivy.tar.gz" | sha256sum -c -
+        tar -xzf trivy.tar.gz trivy
+
+    - name: Scan
+      shell: bash
+      env:
+        TRIVY_DISABLE_TELEMETRY: 'true'
+      run: |
+        "$RUNNER_TEMP/xplorr-scan/trivy" config --quiet --skip-version-check --format json --output "$RUNNER_TEMP/xplorr-scan/report.json" "$GITHUB_WORKSPACE"
+
+    - name: Report
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        CONNECTION_ID: ${{ inputs.connection-id }}
+        XPLORR_URL: ${{ inputs.xplorr-url }}
+      run: REPORT="$RUNNER_TEMP/xplorr-scan/report.json" node "$ACTION_PATH/report.mjs"
