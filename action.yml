@@ -1,5 +1,5 @@
 name: Xplorr scan
-description: Finds security problems in Terraform, Dockerfiles, Kubernetes manifests, Helm charts and CloudFormation, on your own runner.
+description: Finds security problems in infrastructure code (Terraform, Docker, Kubernetes, Helm) and application code, on your own runner.
 branding:
   icon: shield
   color: blue
@@ -11,6 +11,9 @@ inputs:
   xplorr-url:
     description: Address of the Xplorr console.
     default: https://console.xplorr.io
+  code:
+    description: Also scan application code (JavaScript, TypeScript, Python, Java, Go). Set to false to scan infrastructure code only.
+    default: 'true'
 
 runs:
   using: composite
@@ -39,10 +42,35 @@ runs:
       run: |
         "$RUNNER_TEMP/xplorr-scan/trivy" config --quiet --skip-version-check --format json --output "$RUNNER_TEMP/xplorr-scan/report.json" "$GITHUB_WORKSPACE"
 
+    - name: Scan application code
+      if: inputs.code == 'true'
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        OPENGREP_VERSION: 2.2.0
+        SHA256_X64: c5c4eaa125fb86348107e90faedee4fb8dfcd69b02eede3d035a7dd798e73a74
+        SHA256_ARM64: 135a399a546e555f386dec49fd66ccd4a569245d0e304b0109974c98d97470ca
+      run: |
+        case "$RUNNER_ARCH" in
+          X64) build=x86; sum=$SHA256_X64 ;;
+          ARM64) build=aarch64; sum=$SHA256_ARM64 ;;
+        esac
+        cd "$RUNNER_TEMP/xplorr-scan"
+        curl -fsSL --retry 3 -o opengrep "https://github.com/opengrep/opengrep/releases/download/v${OPENGREP_VERSION}/opengrep_linux_${build}"
+        echo "$sum  opengrep" | sha256sum -c -
+        chmod +x opengrep
+        cd "$GITHUB_WORKSPACE"
+        "$RUNNER_TEMP/xplorr-scan/opengrep" scan --config "$ACTION_PATH/rules/code.yml" --taint-intrafile --json --quiet --disable-version-check \
+          --timeout 20 --exclude test --exclude tests --exclude __tests__ --exclude '*.test.*' --exclude '*.min.js' --exclude vendor --exclude node_modules \
+          --output "$RUNNER_TEMP/xplorr-scan/code.json" .
+
     - name: Report
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
         CONNECTION_ID: ${{ inputs.connection-id }}
         XPLORR_URL: ${{ inputs.xplorr-url }}
-      run: REPORT="$RUNNER_TEMP/xplorr-scan/report.json" node "$ACTION_PATH/report.mjs"
+        CODE: ${{ inputs.code }}
+      run: |
+        if [ "$CODE" = true ]; then export CODE_REPORT="$RUNNER_TEMP/xplorr-scan/code.json"; fi
+        REPORT="$RUNNER_TEMP/xplorr-scan/report.json" node "$ACTION_PATH/report.mjs"

@@ -22,6 +22,8 @@ jobs:
       # The action itself, over this repository. Its fixture is wrong on purpose.
       - uses: ./
       - name: The summary lists the known problems
-        run: grep -q "AWS-0107" "$RUNNER_TEMP/xplorr-scan/report.json"
-      - name: Unit tests, with the Trivy the action installed
-        run: TRIVY_BIN="$RUNNER_TEMP/xplorr-scan/trivy" node --test test/report.test.mjs
+        run: |
+          grep -q "AWS-0107" "$RUNNER_TEMP/xplorr-scan/report.json"
+          test -s "$RUNNER_TEMP/xplorr-scan/code.json"
+      - name: Unit tests, with the tools the action installed
+        run: TRIVY_BIN="$RUNNER_TEMP/xplorr-scan/trivy" OPENGREP_BIN="$RUNNER_TEMP/xplorr-scan/opengrep" node --test test/report.test.mjs

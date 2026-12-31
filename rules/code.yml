@@ -1,0 +1,612 @@
+# Xplorr's own code rules, run by Opengrep with --taint-intrafile.
+#
+# Each rule follows data from a web request to a call where it does harm, so a
+# query with parameters or a fixed command is not reported. Written for this
+# repository; no rules of other projects are included. Severity: ERROR is
+# reported as high, WARNING as medium.
+
+rules:
+  # ---------------------------------------------------------------- JavaScript
+  - id: js-sql-injection
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Data from a request becomes part of an SQL query
+    metadata:
+      fix: Pass the value as a query parameter instead of putting it in the SQL text.
+      cwe: CWE-89
+    # Queries are often put together by helpers that take the request's values
+    # and return only placeholders, so a call passes data on only when it is one
+    # of the text methods below or a function in the same file that returns it.
+    options:
+      taint_assume_safe_functions: true
+      taint_assume_safe_indexes: true
+      taint_assume_safe_booleans: true
+      taint_assume_safe_numbers: true
+    pattern-propagators:
+      - patterns:
+          - pattern: $FROM.$METHOD(...)
+          - metavariable-regex:
+              metavariable: $METHOD
+              regex: ^(trim|toString|toLowerCase|toUpperCase|replace|replaceAll|slice|substring|concat|join|split)$
+        from: $FROM
+        to: $FROM.$METHOD(...)
+      - pattern: String($FROM)
+        from: $FROM
+        to: String($FROM)
+    mode: taint
+    pattern-sources: &js-request
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.query
+              - pattern: $REQ.body
+              - pattern: $REQ.params
+              - pattern: $REQ.cookies
+              - pattern: $REQ.headers
+              - pattern: $REQ.originalUrl
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: ^(req|request|ctx|ctx\.request|context\.request)$
+    pattern-sanitizers:
+      - pattern: Number(...)
+      - pattern: parseInt(...)
+      - pattern: parseFloat(...)
+      - pattern: $X.length
+      - pattern: $X.includes(...)
+      - pattern: $X.has(...)
+      # A list of query parameters is where the values belong.
+      - patterns:
+          - pattern: $LIST.push(..., $VALUE, ...)
+          - metavariable-regex: &param-list
+              metavariable: $LIST
+              regex: (?i).*(params?|values?|vals|args|binds?|bindings)$
+          - focus-metavariable: $VALUE
+      - patterns:
+          - pattern: "[...]"
+          - pattern-inside: $LIST = [...]
+          - metavariable-regex: *param-list
+      # Placeholders made for a list: ids.map((_, i) => `$${i + 1}`)
+      - patterns:
+          - pattern: $LIST.map($ARGS => $TEXT)
+          - metavariable-regex:
+              metavariable: $TEXT
+              regex: ^(`[^$]*\$\$\{[^}]*\}[^$]*`|['"]\?['"])$
+      - patterns:
+          - pattern: $LIST.map(($ITEM, $INDEX) => $TEXT)
+          - metavariable-regex:
+              metavariable: $TEXT
+              regex: ^(`[^$]*\$\$\{[^}]*\}[^$]*`|['"]\?['"])$
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $DB.query($SQL, ...)
+              - pattern: $DB.execute($SQL, ...)
+              - pattern: $DB.raw($SQL, ...)
+              - pattern: $DB.$queryRawUnsafe($SQL, ...)
+              - pattern: $DB.$executeRawUnsafe($SQL, ...)
+          - focus-metavariable: $SQL
+          - pattern-not: "{...}"
+
+  - id: js-command-injection
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Data from a request becomes part of a shell command
+    metadata:
+      fix: Use execFile or spawn with a fixed program and the value as one argument, without a shell.
+      cwe: CWE-78
+    options: &safe
+      taint_assume_safe_indexes: true
+      taint_assume_safe_booleans: true
+      taint_assume_safe_numbers: true
+    mode: taint
+    pattern-sources: *js-request
+    pattern-sanitizers:
+      - pattern: Number(...)
+      - pattern: parseInt(...)
+      - pattern: parseFloat(...)
+      - pattern: $X.length
+      - pattern: $X.includes(...)
+      - pattern: $X.has(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: exec($CMD, ...)
+              - pattern: execSync($CMD, ...)
+              - pattern: child_process.exec($CMD, ...)
+              - pattern: child_process.execSync($CMD, ...)
+              - pattern: "spawn($CMD, $ARGS, {..., shell: true, ...})"
+              - pattern: "spawn($X, $CMD, {..., shell: true, ...})"
+          - focus-metavariable: $CMD
+
+  - id: js-code-injection
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Data from a request is run as code
+    metadata:
+      fix: Do not evaluate it. Parse the value (JSON.parse, Number) or look it up in a fixed list.
+      cwe: CWE-95
+    options: *safe
+    mode: taint
+    pattern-sources: *js-request
+    pattern-sinks:
+      - pattern: eval(...)
+      - pattern: new Function(...)
+      - pattern: vm.runInNewContext(...)
+      - pattern: vm.runInThisContext(...)
+      - pattern: $X.unserialize(...)
+
+  - id: js-path-traversal
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Data from a request chooses which file is opened
+    metadata:
+      fix: Look the file up in a fixed list, or take path.basename of the value and join it to a fixed folder.
+      cwe: CWE-22
+    options: *safe
+    mode: taint
+    pattern-sources: *js-request
+    pattern-sanitizers:
+      - pattern: Number(...)
+      - pattern: parseInt(...)
+      - pattern: path.basename(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: fs.$READ($FILE, ...)
+              - pattern: fs.promises.$READ($FILE, ...)
+              - pattern: fsp.$READ($FILE, ...)
+              - pattern: res.sendFile($FILE)
+              - pattern: res.download($FILE, ...)
+          - focus-metavariable: $FILE
+          # Express keeps the file inside root.
+          - pattern-not: "res.download($FILE, {..., root: $ROOT, ...}, ...)"
+
+  - id: js-ssrf
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Data from a request chooses which address the server calls
+    metadata:
+      fix: Check the host against a fixed list before the call, and refuse private addresses.
+      cwe: CWE-918
+    options: *safe
+    mode: taint
+    pattern-sources: *js-request
+    pattern-sanitizers: &js-fixed-host
+      - pattern: Number(...)
+      - pattern: encodeURIComponent(...)
+      # A fixed scheme and host in front: the value only changes the path.
+      - patterns:
+          - pattern-either:
+              - pattern: "`$START${...}...`"
+              - pattern: "\"$START\" + ..."
+          - metavariable-regex:
+              metavariable: $START
+              regex: ^(https?://[^/]+/|/[^/]).*
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: fetch($URL, ...)
+              - pattern: axios($URL, ...)
+              - pattern: axios.$METHOD($URL, ...)
+              - pattern: got($URL, ...)
+              - pattern: needle.$METHOD($URL, ...)
+              - pattern: http.get($URL, ...)
+              - pattern: https.get($URL, ...)
+          - focus-metavariable: $URL
+
+  - id: js-open-redirect
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: Data from a request chooses where the visitor is sent
+    metadata:
+      fix: Redirect to a path on your own site, or check the address against a fixed list.
+      cwe: CWE-601
+    options: *safe
+    mode: taint
+    pattern-sources: *js-request
+    pattern-sanitizers: *js-fixed-host
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: res.redirect($URL)
+              - pattern: res.redirect($STATUS, $URL)
+          - focus-metavariable: $URL
+
+  # -------------------------------------------------------------------- Python
+  - id: python-sql-injection
+    languages: [python]
+    severity: ERROR
+    message: Data from a request becomes part of an SQL query
+    metadata:
+      fix: Pass the value as a query parameter, cursor.execute(sql, (value,)), instead of putting it in the SQL text.
+      cwe: CWE-89
+    options: *safe
+    mode: taint
+    pattern-sources: &py-request
+      - patterns:
+          - pattern-either:
+              - pattern: request.$FIELD
+              - pattern: self.request.$FIELD
+              - pattern: flask.request.$FIELD
+          - metavariable-regex:
+              metavariable: $FIELD
+              regex: ^(args|form|values|json|data|cookies|headers|files|get_json|GET|POST|COOKIES|META|body|query_params|query|match_info|post|path_params|query_string)$
+      # A parameter of a Flask or FastAPI route.
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  @$APP.$ROUTE(...)
+                  def $F(..., $PARAM, ...): ...
+              - pattern-inside: |
+                  @$APP.$ROUTE(...)
+                  async def $F(..., $PARAM, ...): ...
+          - metavariable-regex:
+              metavariable: $ROUTE
+              regex: ^(route|get|post|put|patch|delete)$
+          - focus-metavariable: $PARAM
+    pattern-sanitizers: &py-number
+      - pattern: int(...)
+      - pattern: float(...)
+      - pattern: len(...)
+      - pattern: uuid.UUID(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $DB.execute($SQL, ...)
+              - pattern: $DB.executemany($SQL, ...)
+              - pattern: $DB.executescript($SQL, ...)
+              - pattern: $MODEL.objects.raw($SQL, ...)
+          - focus-metavariable: $SQL
+
+  # The query is built away from the request handler, so the request itself is
+  # out of sight. Text formatting in a query is wrong wherever the value is from.
+  - id: python-sql-built-from-text
+    languages: [python]
+    severity: WARNING
+    message: An SQL query is built by formatting values into its text
+    metadata:
+      fix: Pass the values as query parameters, cursor.execute(sql, (value,)).
+      cwe: CWE-89
+    mode: taint
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              # Straight from a request: python-sql-injection reports it.
+              - patterns:
+                  - pattern: "\"$TEXT\" % $VALUE"
+                  - metavariable-regex:
+                      metavariable: $VALUE
+                      regex: ^(?!.*\brequest\b).*
+              - pattern: "\"$TEXT\".format(...)"
+          - metavariable-regex:
+              metavariable: $TEXT
+              regex: (?is)^\s*(select\s.+\sfrom|insert\s+into|update\s.+\sset|delete\s+from)\s.*(['"=]\s*(%|\{)|values).*
+    pattern-sinks:
+      - patterns:
+          - pattern: $DB.execute($SQL, ...)
+          - focus-metavariable: $SQL
+
+  - id: python-command-injection
+    languages: [python]
+    severity: ERROR
+    message: Data from a request becomes part of a shell command
+    metadata:
+      fix: Call subprocess.run with a list of arguments and without shell=True.
+      cwe: CWE-78
+    options: *safe
+    mode: taint
+    pattern-sources: *py-request
+    pattern-sanitizers:
+      - pattern: int(...)
+      - pattern: shlex.quote(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: os.system($CMD)
+              - pattern: os.popen($CMD, ...)
+              - pattern: subprocess.$RUN($CMD, ..., shell=True, ...)
+              - pattern: subprocess.getoutput($CMD)
+          - focus-metavariable: $CMD
+
+  - id: python-code-injection
+    languages: [python]
+    severity: ERROR
+    message: Data from a request is run as code or loaded as an object
+    metadata:
+      fix: Do not evaluate or unpickle it. Use json.loads, ast.literal_eval or yaml.safe_load.
+      cwe: CWE-95
+    options: *safe
+    mode: taint
+    pattern-sources: *py-request
+    pattern-sanitizers: *py-number
+    pattern-sinks:
+      - pattern: eval(...)
+      - pattern: exec(...)
+      - pattern: pickle.loads(...)
+      - pattern: yaml.unsafe_load(...)
+      - pattern: yaml.load(..., Loader=yaml.Loader, ...)
+      - pattern: yaml.load(..., Loader=yaml.UnsafeLoader, ...)
+      - pattern: flask.render_template_string($T, ...)
+      - patterns:
+          - pattern: render_template_string($T, ...)
+          - focus-metavariable: $T
+
+  - id: python-path-traversal
+    languages: [python]
+    severity: ERROR
+    message: Data from a request chooses which file is opened
+    metadata:
+      fix: Look the file up in a fixed list, or use werkzeug's secure_filename and a fixed folder.
+      cwe: CWE-22
+    options: *safe
+    mode: taint
+    pattern-sources: *py-request
+    pattern-sanitizers:
+      - pattern: int(...)
+      - pattern: os.path.basename(...)
+      - pattern: secure_filename(...)
+      - pattern: werkzeug.utils.secure_filename(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: open($FILE, ...)
+              - pattern: flask.send_file($FILE, ...)
+              - pattern: send_file($FILE, ...)
+          - focus-metavariable: $FILE
+
+  - id: python-ssrf
+    languages: [python]
+    severity: ERROR
+    message: Data from a request chooses which address the server calls
+    metadata:
+      fix: Check the host against a fixed list before the call, and refuse private addresses.
+      cwe: CWE-918
+    options: *safe
+    mode: taint
+    pattern-sources: *py-request
+    pattern-sanitizers:
+      - pattern: int(...)
+      - patterns:
+          - pattern-either:
+              - pattern: "f\"$START{...}...\""
+              - pattern: "\"$START\" + ..."
+              - pattern: "\"$START\" % ..."
+              - pattern: "\"$START\".format(...)"
+          - metavariable-regex:
+              metavariable: $START
+              regex: ^https?://[^/{%]+/.*
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: requests.$METHOD($URL, ...)
+              - pattern: httpx.$METHOD($URL, ...)
+              - pattern: urllib.request.urlopen($URL, ...)
+          - focus-metavariable: $URL
+
+  # ---------------------------------------------------------------------- Java
+  - id: java-sql-injection
+    languages: [java]
+    severity: ERROR
+    message: Data from a request becomes part of an SQL query
+    metadata:
+      fix: Use a PreparedStatement with ? and set the value with setString or setInt.
+      cwe: CWE-89
+    options: *safe
+    mode: taint
+    pattern-sources: &java-request
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.getParameter(...)
+              - pattern: $REQ.getParameterValues(...)
+              - pattern: $REQ.getHeader(...)
+              - pattern: $REQ.getQueryString()
+              - pattern: $REQ.getCookies()
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: (?i)^(req|request|httpRequest|servletRequest)$
+      - patterns:
+          - pattern-either:
+              - pattern-inside: "$R $M(..., @RequestParam $T $PARAM, ...) { ... }"
+              - pattern-inside: "$R $M(..., @RequestParam(...) $T $PARAM, ...) { ... }"
+              - pattern-inside: "$R $M(..., @PathVariable $T $PARAM, ...) { ... }"
+              - pattern-inside: "$R $M(..., @PathVariable(...) $T $PARAM, ...) { ... }"
+              - pattern-inside: "$R $M(..., @RequestBody $T $PARAM, ...) { ... }"
+              - pattern-inside: "$R $M(..., @RequestHeader(...) $T $PARAM, ...) { ... }"
+              - pattern-inside: "$R $M(..., @CookieValue(...) $T $PARAM, ...) { ... }"
+          - metavariable-regex:
+              metavariable: $T
+              regex: ^(?!(int|long|Integer|Long|UUID|boolean|Boolean|double|Double)$).*
+          - focus-metavariable: $PARAM
+    pattern-sanitizers: &java-number
+      - pattern: Integer.parseInt(...)
+      - pattern: Integer.valueOf(...)
+      - pattern: Long.parseLong(...)
+      - pattern: UUID.fromString(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $S.executeQuery($SQL)
+              - pattern: $S.executeUpdate($SQL)
+              - pattern: $S.execute($SQL)
+              - pattern: $S.addBatch($SQL)
+              - pattern: $S.prepareStatement($SQL, ...)
+              - pattern: $S.createNativeQuery($SQL, ...)
+              - pattern: $S.createQuery($SQL, ...)
+              - pattern: $S.queryForObject($SQL, ...)
+              - pattern: $S.queryForList($SQL, ...)
+          - focus-metavariable: $SQL
+
+  - id: java-command-injection
+    languages: [java]
+    severity: ERROR
+    message: Data from a request becomes part of a command
+    metadata:
+      fix: Run a fixed program and pass the value as one argument of ProcessBuilder, never through a shell.
+      cwe: CWE-78
+    options: *safe
+    mode: taint
+    pattern-sources: *java-request
+    pattern-sanitizers: *java-number
+    pattern-sinks:
+      - pattern: Runtime.getRuntime().exec(...)
+      - pattern: "(Runtime $R).exec(...)"
+      - pattern: new ProcessBuilder(...)
+
+  - id: java-unsafe-deserialization
+    languages: [java]
+    severity: ERROR
+    message: Data from a request is turned into Java objects
+    metadata:
+      fix: Use a data format such as JSON, or an ObjectInputFilter that allows only the classes you expect.
+      cwe: CWE-502
+    options: *safe
+    mode: taint
+    pattern-sources: *java-request
+    pattern-sinks:
+      - pattern: new ObjectInputStream(...)
+      - pattern: "(XStream $X).fromXML(...)"
+
+  - id: java-path-traversal
+    languages: [java]
+    severity: ERROR
+    message: Data from a request chooses which file is opened
+    metadata:
+      fix: Look the file up in a fixed list, or check that the normalized path is still inside your folder.
+      cwe: CWE-22
+    options: *safe
+    mode: taint
+    pattern-sources: *java-request
+    pattern-sanitizers:
+      - pattern: FilenameUtils.getName(...)
+      - pattern: Integer.parseInt(...)
+      - pattern: Long.parseLong(...)
+    pattern-sinks:
+      - pattern: new File(...)
+      - pattern: new FileInputStream(...)
+      - pattern: new FileReader(...)
+      - pattern: Paths.get(...)
+      - pattern: Path.of(...)
+
+  - id: java-ssrf
+    languages: [java]
+    severity: ERROR
+    message: Data from a request chooses which address the server calls
+    metadata:
+      fix: Check the host against a fixed list before the call, and refuse private addresses.
+      cwe: CWE-918
+    options: *safe
+    mode: taint
+    pattern-sources: *java-request
+    pattern-sinks:
+      - pattern: new URL(...)
+      - patterns:
+          - pattern-either:
+              - pattern: $T.getForObject($URL, ...)
+              - pattern: $T.getForEntity($URL, ...)
+              - pattern: $T.postForObject($URL, ...)
+          - focus-metavariable: $URL
+
+  # ------------------------------------------------------------------------ Go
+  - id: go-sql-injection
+    languages: [go]
+    severity: ERROR
+    message: Data from a request becomes part of an SQL query
+    metadata:
+      fix: Pass the value as a query argument, db.Query("... WHERE id = $1", id), instead of putting it in the SQL text.
+      cwe: CWE-89
+    options: *safe
+    mode: taint
+    pattern-sources: &go-request
+      - pattern: "($R : *http.Request).URL.Query()"
+      - pattern: "($R : *http.Request).URL.Path"
+      - pattern: "($R : *http.Request).URL.RawQuery"
+      - pattern: "($R : *http.Request).FormValue(...)"
+      - pattern: "($R : *http.Request).PostFormValue(...)"
+      - pattern: "($R : *http.Request).PathValue(...)"
+      - pattern: "($R : *http.Request).Header.Get(...)"
+      - pattern: "($R : *http.Request).Body"
+      - pattern: mux.Vars(...)
+      - pattern: chi.URLParam(...)
+      - pattern: "($C : *gin.Context).Query(...)"
+      - pattern: "($C : *gin.Context).Param(...)"
+      - pattern: "($C : *gin.Context).PostForm(...)"
+    pattern-sanitizers: &go-number
+      - pattern: strconv.Atoi(...)
+      - pattern: strconv.ParseInt(...)
+      - pattern: uuid.Parse(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $DB.Query($SQL, ...)
+              - pattern: $DB.QueryRow($SQL, ...)
+              - pattern: $DB.Exec($SQL, ...)
+              - pattern: $DB.QueryContext($CTX, $SQL, ...)
+              - pattern: $DB.QueryRowContext($CTX, $SQL, ...)
+              - pattern: $DB.ExecContext($CTX, $SQL, ...)
+              - pattern: $DB.Raw($SQL, ...)
+          - focus-metavariable: $SQL
+
+  - id: go-command-injection
+    languages: [go]
+    severity: ERROR
+    message: Data from a request becomes part of a command
+    metadata:
+      fix: Run a fixed program and pass the value as one argument, never through sh -c.
+      cwe: CWE-78
+    options: *safe
+    mode: taint
+    pattern-sources: *go-request
+    pattern-sanitizers: *go-number
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: exec.Command($CMD, ...)
+              - pattern: exec.Command("sh", "-c", $CMD)
+              - pattern: exec.Command("bash", "-c", $CMD)
+              - pattern: exec.CommandContext($CTX, $CMD, ...)
+              - pattern: exec.CommandContext($CTX, "sh", "-c", $CMD)
+              - pattern: exec.CommandContext($CTX, "bash", "-c", $CMD)
+          - focus-metavariable: $CMD
+
+  - id: go-path-traversal
+    languages: [go]
+    severity: ERROR
+    message: Data from a request chooses which file is opened
+    metadata:
+      fix: Use os.Root or filepath.Base, so the path cannot leave your folder.
+      cwe: CWE-22
+    options: *safe
+    mode: taint
+    pattern-sources: *go-request
+    pattern-sanitizers:
+      - pattern: filepath.Base(...)
+      - pattern: path.Base(...)
+      - pattern: strconv.Atoi(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: os.Open($FILE)
+              - pattern: os.OpenFile($FILE, ...)
+              - pattern: os.ReadFile($FILE)
+              - pattern: os.Create($FILE)
+              - pattern: http.ServeFile($W, $R, $FILE)
+          - focus-metavariable: $FILE
+
+  - id: go-ssrf
+    languages: [go]
+    severity: ERROR
+    message: Data from a request chooses which address the server calls
+    metadata:
+      fix: Check the host against a fixed list before the call, and refuse private addresses.
+      cwe: CWE-918
+    options: *safe
+    mode: taint
+    pattern-sources: *go-request
+    pattern-sanitizers: *go-number
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: http.Get($URL)
+              - pattern: http.Post($URL, ...)
+              - pattern: http.NewRequest($METHOD, $URL, ...)
+              - pattern: http.NewRequestWithContext($CTX, $METHOD, $URL, ...)
+          - focus-metavariable: $URL
