@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { toIssues, toSummary } from '../report.mjs';
+import { toCodeIssues, toIssues, toSummary } from '../report.mjs';
 
 const root = fileURLToPath(new URL('./fixture', import.meta.url));
 const script = fileURLToPath(new URL('../report.mjs', import.meta.url));
@@ -114,4 +114,41 @@ test('Trivy finds the known problems in the fixture', { skip: !process.env.TRIVY
   assert.equal(has('AWS-0086', 'main.tf'), 1); // two copies, one issue
   assert.equal(has('AWS-0086', 'modules/bucket/main.tf'), 1);
   assert.equal(has('DS-0002', 'Dockerfile'), 1); // runs as root
+});
+
+const hit = (rule, path, line, over = {}) => ({ check_id: `tmp.rules.${rule}`, path, start: { line }, extra: { message: 'SQL', severity: 'ERROR', lines: 'SOURCE LINE', metadata: { fix: 'Use parameters', cwe: 'CWE-89' }, ...over } });
+
+test('code: one issue per rule and file with its lines, worst first, and no code is copied', () => {
+  const list = toCodeIssues({ results: [hit('js-open-redirect', './a.js', 2, { severity: 'WARNING' }), hit('js-sql-injection', './a.js', 9), hit('js-sql-injection', './a.js', 4), hit('js-sql-injection', './a.js', 4)] });
+  assert.deepEqual(list.map(i => [i.rule, i.severity, i.file, i.line, i.lines]), [['js-sql-injection', 'high', 'a.js', 4, [4, 9]], ['js-open-redirect', 'medium', 'a.js', 2, [2]]]);
+  assert.doesNotMatch(JSON.stringify(list), /SOURCE LINE/);
+  assert.match(toSummary(list), /definitions\/89\.html\)\) \| a\.js:4, 9 /);
+});
+
+test('sends code issues on their own, and says when a file was not fully read', async () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'xplorr-scan-')), 'code.json');
+  for (const [errors, partial] of [[[], false], [[{ type: 'PartialParsing' }], false], [[{ type: 'Timeout' }], true]]) {
+    writeFileSync(file, JSON.stringify({ results: [hit('js-sql-injection', 'a.js', 4)], errors }));
+    const r = await run({ CODE_REPORT: file });
+    assert.equal(r.code, 0, r.out);
+    const sent = r.seen.filter(x => x.url.startsWith('/api'));
+    assert.deepEqual(sent.map(x => x.url.split('/').pop()), ['iac', 'code']);
+    assert.deepEqual([JSON.parse(sent[1].body).issues.length, JSON.parse(sent[1].body).partial], [1, partial]);
+    assert.match(r.summary, /infrastructure code[^]*application code/);
+  }
+});
+
+test('every code rule finds its bad examples and leaves the safe ones alone', { skip: !process.env.OPENGREP_BIN && 'OPENGREP_BIN not set' }, () => {
+  const dir = fileURLToPath(new URL('./code/', import.meta.url));
+  const rules = fileURLToPath(new URL('../rules/code.yml', import.meta.url));
+  const files = readdirSync(dir).map(f => join(dir, f));
+  const out = execFileSync(process.env.OPENGREP_BIN, ['scan', '--config', rules, '--taint-intrafile', '--json', '--quiet', '--disable-version-check', ...files], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const found = JSON.parse(out).results.map(r => `${r.path.split('/').pop()}:${r.start.line} ${r.check_id.split('.').pop()}`);
+  const want = files.flatMap(f => readFileSync(f, 'utf8').split('\n').flatMap((l, i) => {
+    const m = /(?:\/\/|#) bad: ([\w-]+)$/.exec(l);
+    return m ? [`${f.split('/').pop()}:${i + 1} ${m[1]}`] : [];
+  }));
+  assert.deepEqual([...new Set(found)].sort(), want.sort());
+  const ids = [...readFileSync(rules, 'utf8').matchAll(/^ {2}- id: (\S+)/gm)].map(m => m[1]);
+  assert.deepEqual(ids.filter(id => !want.some(w => w.endsWith(` ${id}`))), [], 'rules without an example');
 });
